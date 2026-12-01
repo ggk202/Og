@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OG — Cockpit prototype v0.17.7</title>
+<title>OG — Cockpit prototype v0.17.8</title>
 <style>
   html, body { margin:0; height:100%; background:#000; overflow:hidden;
     font-family: ui-monospace, Menlo, Consolas, monospace; color:#cfd8c0; }
@@ -97,7 +97,7 @@
 </head>
 <body>
 <canvas id="gl"></canvas>
-<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.7</span></div>
+<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.8</span></div>
 <div id="hangar"><div class="load" id="hangarLoad">LOADING SHIP</div>
   <div class="hint">DRAG TO ORBIT · WHEEL TO ZOOM · CLICK A HARDPOINT TO CHOOSE ITS MODULE</div>
   <div class="panel"><h2>HANGAR</h2><div class="sub" id="hullName"></div><div id="hullSel"></div><div class="sub">LOADOUT · SELECT A HARDPOINT, THEN A MODULE</div>
@@ -408,8 +408,15 @@ let loadout = loadLoadout();
 const saveLoadout = () => { try { localStorage.setItem(LOADOUT_KEY, JSON.stringify(loadout)); } catch (e) {} };
 // Lookups by role, so gameplay never names a hardpoint
 const modAt = slot => MODULE_CATALOG[loadout[slot]] || null;
-const slotsWithRole = role => Object.keys(HARDPOINTS).filter(s => modAt(s) && modAt(s).role === role);
-const roleSlot = role => slotsWithRole(role)[0] || null;
+// Which slots carry a role is asked for every target in every physics step; the answer only changes when a module
+// is fitted, so it is cached, and the cache is dropped on every fit and at the start of every frame
+let roleCache = new Map();
+let loadoutVer = 0;                                    // bumped on every fit and hull change (the exterior view's rebuild key)
+const roleCacheClear = () => { roleCache = new Map(); };
+const slotsWithRole = role => { let v = roleCache.get(role);
+  if (!v) { v = Object.keys(HARDPOINTS).filter(s => modAt(s) && modAt(s).role === role); roleCache.set(role, v); }
+  return v.slice(); };
+const roleSlot = role => { slotsWithRole(role); return roleCache.get(role)[0] || null; };
 // The see-through view needs the geodesic EW suite's stitched telescope cameras (the CS-17's bow module)
 const hasDas = () => Object.keys(HARDPOINTS).some(s => loadout[s] === 'mod_geodesic_ew_emitter');
 const hasRole = role => !!roleSlot(role);
@@ -1615,8 +1622,17 @@ const passiveRange = t => DET_BASE*Math.sqrt(targetSig(t))*(ewOut() ? 1 : HULL.l
 // Hysteresis: a contact already held is kept out to CONTACT_HOLD x the range needed to acquire it, so a target
 // at the edge of detection does not flicker in and out
 const CONTACT_HOLD = 1.25, MEM_TIME = 30;
+// Above x10 warp a contact's state is reused for up to 1 s of game time (many physics steps per frame ask it); at
+// normal speeds it is worked out every time
 function contactKind(t) {
   if (!t || t.gone) return null;
+  if (WARPS[warpIdx] > 10) {
+    if (t._ckT !== undefined && simT >= t._ckT && simT - t._ckT < 1) return t._ck;
+    t._ckT = simT; return (t._ck = contactKindNow(t));
+  }
+  t._ckT = undefined; return contactKindNow(t);
+}
+function contactKindNow(t) {
   const r = rangeTo(t), f = t.held ? CONTACT_HOLD : 1;
   if (r > Math.max(f*passiveRange(t), radarOn() ? sensorRange() : 0)) return null;
   if (!losClear(ship, t) || !losClearMoon(ship, t)) return null;
@@ -2559,7 +2575,7 @@ function saturnForces(t0) {
    boulders) so that it can hide a ship. Its dust also dims long sight lines that run close to the ring plane:
    extinction tau = RING.tauMid per metre in the mid-plane, falling off with height like a Gaussian of RING.dustZ. */
 const RING = { a0: 136.30e6, halfW: 8000, cell: 1000, perCell: 18, sigZ: 230, rMin: 3, rMax: 140, slope: 2.4,
-  renderR: 7000, closeR: 2600, refresh: 0.5, tauMid: 2.4e-5, dustZ: 420, shipR: 7, rockRho: 900 };
+  renderR: 7000, closeR: 2600, closeMarg: 400, refreshMove: 250, refreshMax: 20, refresh: 0.5, tauMid: 2.4e-5, dustZ: 420, shipR: 7, rockRho: 900 };
 let ringF = null;            // live field state while the ring mission runs (null otherwise)
 const ringN = a => Math.sqrt(GM_SAT/(a*a*a));
 function wrapPi(a) { a = (a + Math.PI) % (2*Math.PI); if (a < 0) a += 2*Math.PI; return a - Math.PI; }
@@ -2605,12 +2621,15 @@ function ringCell(i, j) {
   return c;
 }
 // Ship-relative position and velocity of a rock now (world axes); satPos/satVel cancel in the difference
-function rockRel(r, t, sx) {
+function rockRel(r, t, sx) { return rockRelInto(r, t, sx, {}); }
+// Same, written into o (the per-step paths reuse one object per rock instead of allocating)
+function rockRelInto(r, t, sx, o) {
   const dt = t - ringF.te, a = RING.a0 + r.x, ph = ringF.th0 + r.s0/RING.a0 + r.n*dt, c = Math.cos(ph), sn = Math.sin(ph);
   const zz = r.zAmp*Math.cos(r.n*dt + r.psi), vz = -r.zAmp*r.n*Math.sin(r.n*dt + r.psi);
   const X = SAT_X, Y = SAT_Y, N = SAT_POLE;
-  return { x: sx.sp[0] + a*(c*X.x + sn*Y.x) + zz*N.x - ship.x, y: sx.sp[1] + a*(c*X.y + sn*Y.y) + zz*N.y - ship.y, z: sx.sp[2] + a*(c*X.z + sn*Y.z) + zz*N.z - ship.z,
-    vx: sx.sv[0] + a*r.n*(-sn*X.x + c*Y.x) + vz*N.x - ship.vx, vy: sx.sv[1] + a*r.n*(-sn*X.y + c*Y.y) + vz*N.y - ship.vy, vz: sx.sv[2] + a*r.n*(-sn*X.z + c*Y.z) + vz*N.z - ship.vz };
+  o.x = sx.sp[0] + a*(c*X.x + sn*Y.x) + zz*N.x - ship.x; o.y = sx.sp[1] + a*(c*X.y + sn*Y.y) + zz*N.y - ship.y; o.z = sx.sp[2] + a*(c*X.z + sn*Y.z) + zz*N.z - ship.z;
+  o.vx = sx.sv[0] + a*r.n*(-sn*X.x + c*Y.x) + vz*N.x - ship.vx; o.vy = sx.sv[1] + a*r.n*(-sn*X.y + c*Y.y) + vz*N.y - ship.vy; o.vz = sx.sv[2] + a*r.n*(-sn*X.z + c*Y.z) + vz*N.z - ship.vz;
+  return o;
 }
 // Rebuild the list of rocks within renderR of the ship (and the close list used for collisions and cover)
 function ringRefresh() {
@@ -2623,13 +2642,33 @@ function ringRefresh() {
     for (let j = j0; j <= j1; j++) for (const r of ringCell(i, j)) near.push(r);
   }
   for (const r of F.anchors) near.push(r);
-  const keep = [], close = [];
+  const keep = [], close = [], p = {};
   for (const r of near) {
-    const p = rockRel(r, simT, sx), d = Math.hypot(p.x, p.y, p.z);
-    if (d < RING.renderR + r.R) { keep.push(r); if (d < RING.closeR + r.R) close.push(r); }
+    rockRelInto(r, simT, sx, p); const d = Math.hypot(p.x, p.y, p.z);
+    if (d < RING.renderR + r.R) { keep.push(r); if (d < RING.closeR + RING.closeMarg + r.R) close.push(r); }
   }
-  F.near = keep; F.close = close; F.refT = simT; F.me = me;
+  F.near = keep; F.close = close; F.refT = simT; F.me = me; F.relT = null;
 }
+// The lists are rebuilt when the ship has moved refreshMove through the field (ring coordinates co-rotate with the
+// local rocks, so that is motion relative to them) or after refreshMax s: the rocks' own drift past a nearly
+// co-orbiting ship is under a metre a second, well inside the close list's margin
+function ringNeedsRefresh() {
+  const F = ringF; if (!F.near || !F.me) return true;
+  if (simT - F.refT > RING.refreshMax || simT < F.refT) return true;
+  const me = ringCoords(ship);
+  return Math.hypot(me.x - F.me.x, me.s - F.me.s, me.z - F.me.z) > RING.refreshMove;
+}
+// Close rocks relative to the ship at the current simT, computed once and shared by collisions, sensors and cover
+function ringRelNow() {
+  const F = ringF; if (F.relT === simT) return;
+  F.sp = satPos(simT); F.sv = satVel(simT);
+  const sx = { sp: F.sp, sv: F.sv };
+  const n = F.close.length;
+  if (!F.cx || F.cx.length < n) { const m = Math.max(64, n*2); F.cx = new Float64Array(m); F.cy = new Float64Array(m); F.cz = new Float64Array(m); F.cR = new Float64Array(m); }
+  for (let i = 0; i < n; i++) { const r = F.close[i], p = rockRelInto(r, simT, sx, r.relNow || (r.relNow = {})); F.cx[i] = p.x; F.cy[i] = p.y; F.cz[i] = p.z; F.cR[i] = r.R; }
+  F.relT = simT;
+}
+
 // Dust extinction (optical depth) along the segment p1 -> p2, from their heights above the ring plane
 function ringTau(z1, z2, L) {
   const s = RING.dustZ*Math.SQRT2;
@@ -2640,15 +2679,19 @@ function ringTau(z1, z2, L) {
 // between them covers the part of the ship's disc (radius shipR) that its own disc overlaps, seen from the sensor
 function rockCover(q, rel = null) {
   const F = ringF; if (!F || !F.close.length) return 1;
+  ringRelNow();
   const dx = q.x - ship.x, dy = q.y - ship.y, dz = q.z - ship.z, D = Math.hypot(dx, dy, dz), ux = dx/D, uy = dy/D, uz = dz/D;
-  const sx = { sp: F.sp, sv: F.sv }; let tr = 1;
-  for (const r of F.close) {
-    const p = r.relNow || rockRel(r, simT, sx);
-    const along = p.x*ux + p.y*uy + p.z*uz;
-    if (along <= r.R || along > D) continue;           // behind the ship, or beyond the sensor
-    const px = p.x - ux*along, py = p.y - uy*along, pz = p.z - uz*along, perp = Math.hypot(px, py, pz);
-    const shipR = RING.shipR*(1 - along/D);             // the ship's disc as projected onto the rock's distance
-    const cov = clamp((r.R + shipR - perp)/(2*shipR), 0, 1);
+  let tr = 1;
+  const X = F.cx, Y = F.cy, Z = F.cz, RR = F.cR, n = F.close.length, cR0 = RING.closeR, sR = RING.shipR;
+  for (let i = 0; i < n; i++) {
+    const x = X[i], y = Y[i], z = Z[i], R = RR[i];
+    const along = x*ux + y*uy + z*uz;
+    if (along <= R || along > D) continue;             // behind the ship, or beyond the sensor
+    const cr = cR0 + R; if (x*x + y*y + z*z > cr*cr) continue;   // in the list's margin only
+    const px = x - ux*along, py = y - uy*along, pz = z - uz*along, perp2 = px*px + py*py + pz*pz;
+    const shipR = sR*(1 - along/D);                     // the ship's disc as projected onto the rock's distance
+    if (perp2 >= (R + shipR)*(R + shipR)) continue;     // clear of the line of sight
+    const cov = clamp((R + shipR - Math.sqrt(perp2))/(2*shipR), 0, 1);
     if (cov > 0) { tr *= 1 - cov; if (tr < 0.01) return 0; }
   }
   return tr;
@@ -2704,14 +2747,12 @@ function ringCluster(t) {
 function ringSensorStep(dt) {
   const F = ringF; F.rwr = []; F.irNow = 0; F.radNow = 0;
   const got = {}, sigIR = irSignature(), me = ringCoords(ship);
-  F.sp = satPos(simT); F.sv = satVel(simT);
-  const sx = { sp: F.sp, sv: F.sv };
-  for (const r of F.close) r.relNow = rockRel(r, simT, sx);
+  ringRelNow();
   for (const t of targets) {
     if (t.gone || !t.ringSens) continue;
     const cl = ringCluster(t), C = F.clusters[cl] || (F.clusters[cl] = { Q: 0, alert: false, cue: null, peak: 0 });
     const rel = new THREE.Vector3(ship.x - t.x, ship.y - t.y, ship.z - t.z), r = rel.length(), u = rel.clone().divideScalar(-r);
-    const tz = ringCoords(t).z, tau = ringTau(tz, me.z, r);
+    const tc = ringCoords(t), tz = tc.z, tau = ringTau(tz, me.z, r);
     const cover = r < 400e3 ? rockCover(t) : 1;
     const aF = C.alert ? RSENS.alertGain : 1;
     // Infrared: always staring
@@ -2790,11 +2831,11 @@ function ringSensorStep(dt) {
 // Collisions: the ship is a capsule along its axis (half-length HULL.length/2, radius RING.shipR); a rock that
 // touches it bounces it off (restitution 0.3, weighted by the masses) and damages the hull with the impact energy
 function ringCollide() {
-  const F = ringF, sx = { sp: satPos(simT), sv: satVel(simT) };
+  const F = ringF; ringRelNow();
   const ax = new THREE.Vector3(0, 0, -1).applyQuaternion(shipQ), half = HULL.length/2, mS = shipMass();
   let warn = null;
   for (const r of F.close) {
-    const p = rockRel(r, simT, sx), d = Math.hypot(p.x, p.y, p.z);
+    const p = r.relNow, d = Math.hypot(p.x, p.y, p.z);
     if (d > r.R + half + 400) continue;
     // time to closest approach (straight-line relative motion), for the proximity warning
     const vr2 = p.vx*p.vx + p.vy*p.vy + p.vz*p.vz, tca = vr2 > 1e-6 ? -(p.x*p.vx + p.y*p.vy + p.z*p.vz)/vr2 : 0;
@@ -2834,7 +2875,7 @@ function ringStep(h) {
   // The ship and the targets have already moved to the end of this step: evaluate the field there too (at ring
   // orbital speed, half a step of mismatch is hundreds of metres)
   const s0 = simT; simT = s0 + h;
-  if (simT - F.refT > RING.refresh || !F.near) ringRefresh();
+  if (ringNeedsRefresh()) ringRefresh();
   ringCollide();
   F.sensAcc += h;
   if (F.sensAcc >= 0.2) { ringSensorStep(F.sensAcc); F.sensAcc = 0; }
@@ -3530,41 +3571,44 @@ function lunarOrbitState(alt, phase, inc = 0, t = simT) {
   const px = r*Math.cos(phase), py = r*Math.sin(phase), vx = -v*Math.sin(phase), vy = v*Math.cos(phase);
   return { x: m[0] + px, y: m[1] + py*c, z: m[2] + py*n, vx: mv[0] + vx, vy: mv[1] + vy*c, vz: mv[2] + vy*n };
 }
-function gravAcc(x, y, z, t) {
+// Gravity, written without allocations (it runs four times per body per physics step); the arithmetic is the same,
+// operation for operation, as the original closure-based version, so trajectories are bit-identical
+const GA_OUT = [0, 0, 0];
+function gaThird(c0, c1, c2, GM, x, y, z, o) {
+  const dx = c0-x, dy = c1-y, dz = c2-z, d2 = dx*dx + dy*dy + dz*dz, d = Math.sqrt(d2), f = GM/(d2*d);
+  const rc2 = c0*c0 + c1*c1 + c2*c2, rc = Math.sqrt(rc2), fi = GM/(rc2*rc);
+  o[0] += f*dx - fi*c0; o[1] += f*dy - fi*c1; o[2] += f*dz - fi*c2;
+}
+function gravAccInto(x, y, z, t, o) {
   const r2 = x*x + y*y + z*z, r = Math.sqrt(r2);
   const fE = -GM_E/(r2*r);
-  let ax = fE*x, ay = fE*y, az = fE*z;
-  // Third bodies (Moon, Sun, Mars): direct pull minus their pull on Earth (the frame accelerates with Earth)
-  const third = (c, GM) => {
-    const dx = c[0]-x, dy = c[1]-y, dz = c[2]-z, d2 = dx*dx + dy*dy + dz*dz, d = Math.sqrt(d2), f = GM/(d2*d);
-    const rc2 = c[0]*c[0] + c[1]*c[1] + c[2]*c[2], rc = Math.sqrt(rc2), fi = GM/(rc2*rc);
-    ax += f*dx - fi*c[0]; ay += f*dy - fi*c[1]; az += f*dz - fi*c[2];
-  };
-  third(moonPos(t), GM_M);
+  o[0] = fE*x; o[1] = fE*y; o[2] = fE*z;
+  // Third bodies (Moon, Sun, Mars, Saturn, Titan): direct pull minus their pull on Earth (the frame accelerates with Earth)
+  const ma = MOON_PHASE0 + 2*Math.PI*t/T_MOON;
+  gaThird(R_EM*Math.cos(ma), R_EM*Math.sin(ma), 0, GM_M, x, y, z, o);
   const E = eph(t);
-  third(E.sun, GM_SUN); third(E.mars, GM_MARS); third(E.sat, GM_SAT); third(E.titan, GM_TITAN);
-  return [ax, ay, az];
+  gaThird(E.sun[0], E.sun[1], E.sun[2], GM_SUN, x, y, z, o); gaThird(E.mars[0], E.mars[1], E.mars[2], GM_MARS, x, y, z, o);
+  gaThird(E.sat[0], E.sat[1], E.sat[2], GM_SAT, x, y, z, o); gaThird(E.titan[0], E.titan[1], E.titan[2], GM_TITAN, x, y, z, o);
+  return o;
 }
+function gravAcc(x, y, z, t) { return gravAccInto(x, y, z, t, [0, 0, 0]); }
 // RK4 in place. ex/ey/ez: extra constant acceleration (thrust) over the step.
 function rk4(s, h, ex, ey, ez) {
-  const t = simT;
-  const d = (x,y,z,vx,vy,vz,tt) => {
-    const a = gravAcc(x,y,z,tt);
-    return [vx, vy, vz, a[0]+ex, a[1]+ey, a[2]+ez];
-  };
-  const k1 = d(s.x,s.y,s.z,s.vx,s.vy,s.vz, t);
-  const k2 = d(s.x+0.5*h*k1[0], s.y+0.5*h*k1[1], s.z+0.5*h*k1[2],
-               s.vx+0.5*h*k1[3], s.vy+0.5*h*k1[4], s.vz+0.5*h*k1[5], t+0.5*h);
-  const k3 = d(s.x+0.5*h*k2[0], s.y+0.5*h*k2[1], s.z+0.5*h*k2[2],
-               s.vx+0.5*h*k2[3], s.vy+0.5*h*k2[4], s.vz+0.5*h*k2[5], t+0.5*h);
-  const k4 = d(s.x+h*k3[0], s.y+h*k3[1], s.z+h*k3[2],
-               s.vx+h*k3[3], s.vy+h*k3[4], s.vz+h*k3[5], t+h);
-  s.x  += h/6*(k1[0]+2*k2[0]+2*k3[0]+k4[0]);
-  s.y  += h/6*(k1[1]+2*k2[1]+2*k3[1]+k4[1]);
-  s.z  += h/6*(k1[2]+2*k2[2]+2*k3[2]+k4[2]);
-  s.vx += h/6*(k1[3]+2*k2[3]+2*k3[3]+k4[3]);
-  s.vy += h/6*(k1[4]+2*k2[4]+2*k3[4]+k4[4]);
-  s.vz += h/6*(k1[5]+2*k2[5]+2*k3[5]+k4[5]);
+  const t = simT, a = GA_OUT;
+  gravAccInto(s.x, s.y, s.z, t, a);
+  const k1x = s.vx, k1y = s.vy, k1z = s.vz, k1u = a[0]+ex, k1v = a[1]+ey, k1w = a[2]+ez;
+  gravAccInto(s.x+0.5*h*k1x, s.y+0.5*h*k1y, s.z+0.5*h*k1z, t+0.5*h, a);
+  const k2x = s.vx+0.5*h*k1u, k2y = s.vy+0.5*h*k1v, k2z = s.vz+0.5*h*k1w, k2u = a[0]+ex, k2v = a[1]+ey, k2w = a[2]+ez;
+  gravAccInto(s.x+0.5*h*k2x, s.y+0.5*h*k2y, s.z+0.5*h*k2z, t+0.5*h, a);
+  const k3x = s.vx+0.5*h*k2u, k3y = s.vy+0.5*h*k2v, k3z = s.vz+0.5*h*k2w, k3u = a[0]+ex, k3v = a[1]+ey, k3w = a[2]+ez;
+  gravAccInto(s.x+h*k3x, s.y+h*k3y, s.z+h*k3z, t+h, a);
+  const k4x = s.vx+h*k3u, k4y = s.vy+h*k3v, k4z = s.vz+h*k3w, k4u = a[0]+ex, k4v = a[1]+ey, k4w = a[2]+ez;
+  s.x  += h/6*(k1x+2*k2x+2*k3x+k4x);
+  s.y  += h/6*(k1y+2*k2y+2*k3y+k4y);
+  s.z  += h/6*(k1z+2*k2z+2*k3z+k4z);
+  s.vx += h/6*(k1u+2*k2u+2*k3u+k4u);
+  s.vy += h/6*(k1v+2*k2v+2*k3v+k4v);
+  s.vz += h/6*(k1w+2*k2w+2*k3w+k4w);
 }
 
 function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
@@ -6164,13 +6208,22 @@ const pointInPoly = (x, y, poly) => {
    onto the MFD as monochrome video, with the docking cues over it. Scene axes = ship body axes. */
 const DOCKCAM = { R: null, scene: null, cam: null, obj: null, earth: null, stars: null, sun: null, flood: null, loading: false, failed: false };
 const DOCKCAM_W = 512, DOCKCAM_H = 286;
+/* The camera renders through the main renderer into an off-screen target (no second WebGL context, no second copy
+   of the booster's meshes and textures on the GPU). The target is flagged as an XR target, which in three r160 is
+   what makes it get the screen's tone mapping and sRGB output; its storage is pinned to plain RGBA8 so the encoding
+   isn't applied twice. The picture comes back to the CPU through a pixel buffer and a fence, read one display update
+   later, so the frame never waits on the GPU. */
 function dockCamInit() {
-  const D = DOCKCAM, cv = document.createElement('canvas'); cv.width = DOCKCAM_W; cv.height = DOCKCAM_H;
-  try { D.R = new THREE.WebGLRenderer({ canvas: cv, antialias: true, preserveDrawingBuffer: true }); }
-  catch (e) { D.failed = true; return; }
-  D.R.setSize(DOCKCAM_W, DOCKCAM_H, false); D.R.outputColorSpace = THREE.SRGBColorSpace; D.R.toneMapping = THREE.ACESFilmicToneMapping;
+  const D = DOCKCAM, gl = renderer.getContext();
+  D.rt = new THREE.WebGLRenderTarget(DOCKCAM_W, DOCKCAM_H, { samples: 4 });
+  D.rt.isXRRenderTarget = true; D.rt.texture.colorSpace = THREE.SRGBColorSpace; D.rt.texture.internalFormat = 'RGBA8';
+  D.cv = document.createElement('canvas'); D.cv.width = DOCKCAM_W; D.cv.height = DOCKCAM_H; D.g2 = D.cv.getContext('2d');
+  D.px = new Uint8Array(DOCKCAM_W*DOCKCAM_H*4); D.img = new ImageData(new Uint8ClampedArray(D.px.buffer), DOCKCAM_W, DOCKCAM_H);
+  D.async = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
+  if (D.async) { D.pbo = gl.createBuffer(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, D.pbo); gl.bufferData(gl.PIXEL_PACK_BUFFER, D.px.byteLength, gl.STREAM_READ); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); }
+  D.ready = true;
   D.scene = new THREE.Scene(); D.scene.background = new THREE.Color(0x000000);
-  D.scene.environment = new THREE.PMREMGenerator(D.R).fromScene(new RoomEnvironment(), 0.04).texture;
+  D.scene.environment = scene.environment;
   D.scene.environmentIntensity = 0.25;
   D.cam = new THREE.PerspectiveCamera(46, DOCKCAM_W/DOCKCAM_H, 0.3, 8000);
   D.sun = new THREE.DirectionalLight(0xffffff, 3.2); D.scene.add(D.sun, D.sun.target);
@@ -6186,8 +6239,19 @@ function dockCamInit() {
 }
 function dockCamRender() {
   const D = DOCKCAM;
-  if (!D.R && !D.failed) dockCamInit();
+  if (!D.ready && !D.failed) { try { dockCamInit(); } catch (e) { console.warn('dock camera', e); D.failed = true; } }
   if (D.failed) return false;
+  const nowMs = performance.now(); if (nowMs - (D.callT || 0) < 30) return true;   // several screens on this page: one render per update
+  D.callT = nowMs;
+  // Collect the picture requested last time, if the GPU has finished it; otherwise keep showing the previous one
+  const gl = renderer.getContext();
+  if (D.fence) {
+    const st = gl.clientWaitSync(D.fence, 0, 0);
+    if (st !== gl.ALREADY_SIGNALED && st !== gl.CONDITION_SATISFIED) return true;
+    gl.deleteSync(D.fence); D.fence = null;
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, D.pbo); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, D.px); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    D.g2.putImageData(D.img, 0, 0); D.have = true;
+  }
   if (!D.obj && !D.loading) {
     D.loading = true;
     loadModel(BOOSTER.file).then(tpl => { D.obj = tpl.clone(true); D.scene.add(D.obj); }).catch(() => { D.loading = false; });
@@ -6212,7 +6276,18 @@ function dockCamRender() {
       D.obj.position.copy(G.bpB); D.obj.quaternion.copy(toBody).multiply(b.bq);
     }
   }
-  D.R.render(D.scene, D.cam);
+  const prevRT = renderer.getRenderTarget();
+  renderer.setRenderTarget(D.rt); renderer.render(D.scene, D.cam);
+  if (D.async) {
+    // three has resolved the multisampled picture into the target's framebuffer; read it into the pixel buffer
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, renderer.properties.get(D.rt).__webglFramebuffer);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, D.pbo); gl.readPixels(0, 0, DOCKCAM_W, DOCKCAM_H, gl.RGBA, gl.UNSIGNED_BYTE, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    D.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); gl.flush();
+    renderer.resetState();                           // raw GL calls above: let three rebind from scratch
+  } else {
+    renderer.readRenderTargetPixels(D.rt, 0, 0, DOCKCAM_W, DOCKCAM_H, D.px); D.g2.putImageData(D.img, 0, 0); D.have = true;
+  }
+  renderer.setRenderTarget(prevRT);
   return true;
 }
 function drawDock(g, W, H, idx) {
@@ -6223,7 +6298,8 @@ function drawDock(g, W, H, idx) {
   if (ok) {
     // Monochrome video: grey, contrast, then the phosphor tint; slight roll noise
     g.save(); g.filter = 'grayscale(1) contrast(1.35) brightness(1.15)';
-    g.drawImage(DOCKCAM.R.domElement, 0, y0, W, vh); g.restore();
+    if (DOCKCAM.have) { g.translate(0, y0 + vh); g.scale(1, -1); g.drawImage(DOCKCAM.cv, 0, 0, W, vh); }   // GL rows run bottom-up
+    g.restore();
     g.save(); g.globalCompositeOperation = 'multiply'; g.fillStyle = '#9dffb4'; g.fillRect(0, y0, W, vh); g.restore();
     g.fillStyle = 'rgba(125,255,154,0.05)'; const ny = y0 + ((performance.now()/9) % vh); g.fillRect(0, ny, W, 6);
   } else txt(g, W/2, y0 + vh/2, 'CAMERA FAULT', AMB, '26px monospace', 'center');
@@ -8489,6 +8565,9 @@ window.addEventListener('keydown', e => {
   onEdge(e.code);
 });
 window.addEventListener('keyup', e => held.delete(e.code));
+// A key or button released while another window has focus never sends keyup: forget everything held when focus goes
+window.addEventListener('blur', () => held.clear());
+document.addEventListener('visibilitychange', () => { if (document.hidden) held.clear(); });
 
 window.addEventListener('pointerdown', e => {
   const code = 'Mouse' + e.button;
@@ -10252,7 +10331,7 @@ function setHull(id) {
   HARDPOINTS = HULL.hardpoints; DEFAULT_LOADOUT = HULL.defaultLoadout; LOADOUT_KEY = HULL.loadoutKey;
   Object.assign(SHIP, HULL.ship); RCS_K = HULL.rcsK; RCS_ARM = HULL.rcsArm;
   Object.assign(POWER, OG1_POWER, HULL.power); Object.assign(THERM, OG1_THERM, HULL.therm);
-  loadout = loadLoadout();
+  loadout = loadLoadout(); roleCacheClear(); loadoutVer++;
   applyModuleStats(); resetDamage(); resetPdcMounts(); applyLoadoutToShip(); battery = battCapEff();
   scopeZoom = Math.min(scopeZoom, scopeOptics().zooms.length - 1);
   applyCockpitVariant();
@@ -10306,7 +10385,7 @@ function applyLoadoutToShip() {
 }
 function fitModule(slot, id) {
   if (id !== null && !modulesFor(slot).includes(id)) return;
-  loadout[slot] = id;
+  loadout[slot] = id; roleCacheClear(); loadoutVer++;
   saveLoadout(); sfx.click();
   showSlotModel(slot);
   hangar.sel = null;
@@ -12343,7 +12422,7 @@ function dasHide() { if (das.cv) das.cv.style.display = 'none'; }
    rings, Titan, each placed along its true direction at a capped distance with its true angular size. Other ships
    are points of light with labels; KR-01 Buryia, the one enemy with a model, is drawn when within 60 km. */
 const ext = { on: false, mode: 0, built: false, yaw: 2.5, pitch: 0.28, dist: 0, drag: null, key: '', ship: null, loading: false,
-  doors: {}, mods: {}, pivots: {}, booster: null, boss: null, trails: new Map(), flashT: new Map() };
+  doors: {}, mods: {}, pivots: {}, booster: null, boss: null, trails: new Map(), flashT: new WeakMap() };
 const EXT_FAR = 9e5;                                 // far-pass bodies sit no further than this, scaled to their true angular size
 function extTex(w, h, paint) { const c = document.createElement('canvas'); c.width = w; c.height = h; paint(c.getContext('2d'), w, h);
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t; }
@@ -12420,6 +12499,7 @@ function extBuild() {
   ext.rings = new THREE.Mesh(rgeo, new THREE.MeshBasicMaterial({ map: rc, transparent: true, side: THREE.DoubleSide, depthWrite: false }));
   ext.far.add(ext.rings);
   ext.elev = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xd8d0c0, transparent: true, opacity: 0.8 }));
+  ext.elev.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(4096*6), 3));   // filled in place each frame
   ext.elev.frustumCulled = false; ext.far.add(ext.elev);
   ext.sunDisc = new THREE.Sprite(new THREE.SpriteMaterial({ map: extTex(64, 64, (g) => { const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
     gr.addColorStop(0, 'rgba(255,255,250,1)'); gr.addColorStop(0.25, 'rgba(255,245,220,0.9)'); gr.addColorStop(1, 'rgba(255,230,180,0)'); g.fillStyle = gr; g.fillRect(0, 0, 64, 64); }),
@@ -12481,7 +12561,7 @@ function extGlow(pos, size, color, op = 1, scene = ext.scene) {
 }
 // The fitted ship: hull, modules on their hardpoints, LO bay doors, the booster when docked
 function extLoadShip() {
-  const key = HULL.id + '|' + JSON.stringify(loadout);
+  const key = HULL.id + '|' + loadoutVer;
   if (ext.key === key || ext.loading) return;
   ext.loading = true;
   const H = HULL, fitted = [...new Set(Object.keys(HARDPOINTS).map(modAt).filter(Boolean).map(m => m.file))];
@@ -12654,8 +12734,10 @@ function extRender(dt) {
   const near = [[pE, R_E, 0x6688bb], [pM, R_MOON, 0x888888], [pMa, R_MARS, 0x996644], [pS, R_SAT, 0xaa9966], [pT, R_TITAN, 0x997744]].sort((a, b) => a[0].d/a[1] - b[0].d/b[1])[0];
   ext.planetShine.color.set(near[2]); ext.planetShine.intensity = clamp(1.2*near[1]/near[0].d, 0, 0.8); ext.planetShine.position.copy(near[0].v).normalize().multiplyScalar(1000);
   // Mars elevator, scaled with Mars
-  { const segs = ELEV ? elevLines(now) : [], arr = []; for (const pl of segs) for (let i = 0; i + 1 < pl.length; i++) { const a = rel(...pl[i]).multiplyScalar(pMa.k), b = rel(...pl[i + 1]).multiplyScalar(pMa.k); arr.push(a.x, a.y, a.z, b.x, b.y, b.z); }
-    ext.elev.geometry.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3)); ext.elev.visible = arr.length > 0; }
+  { const segs = ELEV ? elevLines(now) : [], attr = ext.elev.geometry.attributes.position, arr = attr.array, cap = arr.length/6; let n = 0;
+    for (const pl of segs) for (let i = 0; i + 1 < pl.length && n < cap; i++) { const a = rel(...pl[i]).multiplyScalar(pMa.k), b = rel(...pl[i + 1]).multiplyScalar(pMa.k);
+      arr[n*6] = a.x; arr[n*6 + 1] = a.y; arr[n*6 + 2] = a.z; arr[n*6 + 3] = b.x; arr[n*6 + 4] = b.y; arr[n*6 + 5] = b.z; n++; }
+    ext.elev.geometry.setDrawRange(0, n*2); attr.needsUpdate = n > 0; ext.elev.visible = n > 0; }
   // The ship: bays, turrets, booster, plume
   if (ext.ship) {
     extBays(); extTurrets(bq); extRadiators();
@@ -12796,6 +12878,7 @@ function extOverlay(bq) {
 // look at the booster) doesn't wait on a download or a shader compile
 function extPreload() {
   perf.launchT = performance.now();
+  ext.mode = 0; ext.on = false; ext.drag = null; extHide();   // every mission starts in the cockpit
   try {
     if (typeof document === 'undefined' || !renderer) return;
     if (!ext.built) extBuild();
@@ -12924,6 +13007,7 @@ function perfHudDraw() {
 
 /* ================= MAIN LOOP ================= */
 function step(dt) {
+  roleCacheClear();
   const c = controlState();
   // Time warp: flying by hand (turning, translating, laser) or holding a lead stops it; holding only the main
   // engine, or a prograde/retrograde hold, or a stage autopilot burn allow thrust warp up to WARPS[WARP_THRUST]
