@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OG — Cockpit prototype v0.17.4</title>
+<title>OG — Cockpit prototype v0.17.5</title>
 <style>
   html, body { margin:0; height:100%; background:#000; overflow:hidden;
     font-family: ui-monospace, Menlo, Consolas, monospace; color:#cfd8c0; }
@@ -97,7 +97,7 @@
 </head>
 <body>
 <canvas id="gl"></canvas>
-<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.4</span></div>
+<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.5</span></div>
 <div id="hangar"><div class="load" id="hangarLoad">LOADING SHIP</div>
   <div class="hint">DRAG TO ORBIT · WHEEL TO ZOOM · CLICK A HARDPOINT TO CHOOSE ITS MODULE</div>
   <div class="panel"><h2>HANGAR</h2><div class="sub" id="hullName"></div><div id="hullSel"></div><div class="sub">LOADOUT · SELECT A HARDPOINT, THEN A MODULE</div>
@@ -879,6 +879,7 @@ const ACTIONS = [
   { id:'cycleSub',   label:'Cycle boss subsystem',     def:'KeyU', edge:true },
   { id:'toggleDas',  label:'See-through EW view (toggle)', def:'KeyO', edge:true },
   { id:'extView',    label:'Exterior view (cycle)',    def:'KeyZ', edge:true },
+  { id:'perfHud',    label:'Performance panel (toggle)', def:'Backquote', edge:true },
   { id:'toggleEw',   label:'EW suite extend/stow (LO)', def:'BracketLeft', edge:true },
   { id:'toggleBays', label:'Turret bay doors (LO)',     def:'BracketRight', edge:true },
   { id:'cycleRange', label:'Tactical range scale',     def:'KeyM', edge:true },
@@ -4467,8 +4468,11 @@ function physicsStep(h) {
 
 /* ================= THREE.JS: RENDERER & SCENE ================= */
 const canvas = document.getElementById('gl');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+// Edge smoothing (MSAA) only where pixels are coarse: on a 2x screen it costs a lot and adds little. Ask for the faster
+// GPU where a machine has two. Resolution is managed by the adaptive scaler (perfAdapt).
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: (window.devicePixelRatio || 1) < 2, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.info.autoReset = false;                   // counted over a whole frame (several render passes); reset in perfBegin
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -4650,11 +4654,90 @@ const jewelCols = [0xff3322, 0x33ff66, 0xffaa22];
 });
 ckParent = null;
 
-// Canvas texture helper
+/* Canvas change detection. The cockpit screens and overlays are 2D canvases redrawn many times a second, mostly with
+   the same picture; copying an unchanged canvas to the GPU (or recompositing an unchanged page overlay) is wasted
+   work, and expensive on desktop Chrome. Both wrappers hash every drawing call and state change made through them.
+   hashCtx draws immediately and only reports whether the picture changed since the last check; recCtx records the
+   calls and draws them at flush() only if they differ from last time. Images, other canvases and patterns can change
+   without their arguments changing, so a frame that uses one always counts as changed. */
+const CV_IMMEDIATE = new Set(['measureText', 'isPointInPath', 'isPointInStroke', 'getTransform', 'getLineDash', 'getImageData', 'createImageData', 'getContextAttributes']);
+const CV_GRAD = new Set(['createLinearGradient', 'createRadialGradient', 'createConicGradient']);
+const CV_FORCE = new Set(['drawImage', 'putImageData', 'createPattern']);
+function cvHasher() {
+  const H = { a: 0x811c9dc5|0, b: 0x1234567, force: false };
+  H.int = x => { H.a = Math.imul(H.a ^ x, 0x01000193); H.b = Math.imul((H.b + x) ^ (H.b >>> 15), 0x2c1b3c6d); };
+  H.val = v => {
+    if (typeof v === 'number') H.int(Math.round(v*64)|0);
+    else if (typeof v === 'string') { H.int(v.length + 7); for (let i = 0; i < v.length; i++) H.int(v.charCodeAt(i)); }
+    else if (typeof v === 'boolean') H.int(v ? 3 : 5);
+    else if (v == null) H.int(11);
+    else if (v.__h !== undefined) H.int(v.__h);                       // a gradient: its own content hash
+    else if (v.__ckey !== undefined) H.val(v.__ckey);                 // a tracked canvas: what was last drawn on it
+    else if (Array.isArray(v)) { H.int(v.length + 13); v.forEach(H.val); }
+    else H.force = true;                                              // image, canvas, pattern: content unknown
+  };
+  H.name = k => { for (let i = 0; i < k.length; i++) H.int(k.charCodeAt(i) + 31); };
+  H.key = () => `${H.a}:${H.b}`;
+  H.reset = () => { H.a = 0x811c9dc5|0; H.b = 0x1234567; H.force = false; };
+  return H;
+}
+function cvGradient(real, k, args) {
+  const gr = real[k](...args), G = cvHasher(); G.name(k); args.forEach(G.val); gr.__h = G.a ^ G.b;
+  const add = gr.addColorStop.bind(gr);
+  gr.addColorStop = (o, c) => { G.val(o); G.val(c); gr.__h = G.a ^ G.b; add(o, c); };
+  return gr;
+}
+function hashCtx(real) {
+  const H = cvHasher(), fns = {};
+  const px = new Proxy(real, {
+    get(t, k) {
+      if (k === '__hasher') return H;
+      const v = t[k]; if (typeof v !== 'function') return v;
+      return fns[k] || (fns[k] = CV_GRAD.has(k) ? (...a) => { H.name(k); a.forEach(H.val); return cvGradient(t, k, a); }
+        : CV_IMMEDIATE.has(k) ? v.bind(t)
+        : (...a) => { H.name(k); a.forEach(H.val); if (CV_FORCE.has(k)) H.force = true; return v.apply(t, a); });
+    },
+    set(t, k, v) { H.name(k); H.val(v); t[k] = v; return true; },
+  });
+  return px;
+}
+function recCtx(real) {
+  const H = cvHasher(), ops = [], fns = {}; let last = '';
+  const px = new Proxy(real, {
+    get(t, k) {
+      if (k === 'flush') return flush;
+      if (k === 'invalidate') return () => { last = ''; };
+      const v = t[k]; if (typeof v !== 'function') return v;
+      return fns[k] || (fns[k] = CV_GRAD.has(k) ? (...a) => cvGradient(t, k, a)
+        : CV_IMMEDIATE.has(k) ? v.bind(t)
+        : (...a) => { H.name(k); a.forEach(H.val); if (CV_FORCE.has(k)) H.force = true; ops.push(k, a); });
+    },
+    set(t, k, v) { H.name(k); H.val(v); t[k] = v; ops.push(k, [v], true); return true; },   // applied now too (measureText needs the font)
+  });
+  // Draws the recorded frame if it differs from the last one drawn; returns whether it drew
+  function flush() {
+    const key = H.key() + ':' + ops.length, draw = H.force || key !== last;
+    if (draw) { last = key; for (let i = 0; i < ops.length; ) { const k = ops[i], a = ops[i + 1];
+      if (ops[i + 2] === true) { real[k] = a[0]; i += 3; } else { real[k](...a); i += 2; } } }
+    ops.length = 0; H.reset(); return draw;
+  }
+  // property ops carry a marker, so the op list is read in steps of 2 or 3
+  return px;
+}
+const cvStats = { up: 0, skip: 0, forced: 0 };
+// Canvas texture helper. Its texture is only re-sent to the GPU when what was drawn since the last send differs.
 function canvasTex(w, h, draw) {
   const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
-  const g = cv.getContext('2d'); draw && draw(g, w, h);
+  const raw = cv.getContext('2d'); draw && draw(raw, w, h);
   const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8;
+  const g = hashCtx(raw), H = g.__hasher; let sent = '';
+  Object.defineProperty(t, 'needsUpdate', { configurable: true, set(v) {
+    if (!v) return;
+    const key = H.key();
+    if (H.force || key !== sent) { sent = key; cv.__ckey = H.force ? key + ':' + (++cvStats.forced) : key; t.version++; t.source.needsUpdate = true; cvStats.up++; }
+    else cvStats.skip++;
+    H.reset();
+  } });
   return { cv, g, tex: t };
 }
 function labelMesh(text, w, h, x, y, z, color = '#e6dfc4') {
@@ -8273,6 +8356,7 @@ let rebinding = null;
 const codeName = code => {
   if (!code) return '—';
   if (code.startsWith('Mouse')) return ['Mouse Left','Mouse Middle','Mouse Right'][+code.slice(5)] || code;
+  if (code === 'Backquote') return '` (§)';             // the key left of 1 (labelled § on Swiss and German Macs)
   return code.replace(/^Key/, '').replace(/^Digit/, '');
 };
 function buildTable() {
@@ -8347,6 +8431,7 @@ function onAction(id) {
       sfx.click(); sfx.dockMotors(ew ? HULL.lo.ewTransit : HULL.lo.bayTransit);   // actuators
       break;
     }
+    case 'perfHud': perf.on = !perf.on; perfHudShow(); break;
     case 'extView': ext.mode = (ext.mode + 1) % 3; ext.on = ext.mode > 0; sfx.click();
       if (ext.mode === 2 && !targets[curTarget]) { ext.mode = 0; ext.on = false; }
       if (!ext.on) extHide(); break;
@@ -12059,7 +12144,7 @@ function dasBuild() {
   das.objs = new Map();
   // 2D layer
   das.cv = document.createElement('canvas'); das.cv.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;z-index:5;display:none';
-  document.body.appendChild(das.cv); das.g = das.cv.getContext('2d');
+  document.body.appendChild(das.cv); das.g = recCtx(das.cv.getContext('2d'));
 }
 // Simple stand-ins for the bases, weapon stations and guard ships (metres, built along -Z = forward)
 function dasObj(t) {
@@ -12085,7 +12170,7 @@ function dasRender() {
   const bq = toBodyQ(), F = ringF, now = simT;
   if (!ewOut()) {                                     // EW suite stowed: no imagery, symbology only
     for (const c of [das.cam]) { c.fov = camera.fov; c.aspect = camera.aspect; c.updateProjectionMatrix(); camera.getWorldQuaternion(c.quaternion); }
-    das.vRel = null; dasOverlay(bq); return;
+    das.vRel = null; overlayFrame(das, dasOverlay, bq); return;
   }
   for (const c of [das.cam, das.farCam]) { c.fov = camera.fov; c.aspect = camera.aspect; c.updateProjectionMatrix(); camera.getWorldQuaternion(c.quaternion); }
   const sunB = SUN_DIR.clone().applyQuaternion(bq);
@@ -12150,12 +12235,20 @@ function dasRender() {
   renderer.clearDepth(); renderer.render(das.far, das.farCam);
   renderer.clearDepth(); renderer.render(das.scene, das.cam);
   renderer.autoClear = true;
-  dasOverlay(bq);
+  overlayFrame(das, dasOverlay, bq);
 }
 // 2D layer: RWR, meters, warnings, markers
+// Page overlays (see-through view, exterior labels): drawn at most 30 times a second, and only put on the page when the
+// picture differs from the one already there
+function overlayFrame(o, fn, bq) {
+  const now = performance.now();
+  if (o.cv.style.display !== 'none' && now - (o.ovT || 0) < 33) return;
+  o.ovT = now; fn(bq);
+  if (o.g.flush()) perf.ovDraw++; else perf.ovSkip++;
+}
 function dasOverlay(bq) {
   const cv = das.cv, W = innerWidth, H = innerHeight;
-  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; das.g.invalidate(); }
   cv.style.display = 'block';
   const g = das.g, F = ringF, cam = das.cam; g.clearRect(0, 0, W, H);
   const GRN = '#8dffb0', AMB = '#ffcf6a', RED = '#ff5050', DIMC = 'rgba(160,190,170,0.6)';
@@ -12376,7 +12469,7 @@ function extBuild() {
   }
   // 2D layer: labels and the HUD line
   ext.cv = document.createElement('canvas'); ext.cv.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;z-index:5;display:none';
-  document.body.appendChild(ext.cv); ext.g = ext.cv.getContext('2d');
+  document.body.appendChild(ext.cv); ext.g = recCtx(ext.cv.getContext('2d'));
 }
 // Glow sprites from a pool, reset every frame
 function extGlow(pos, size, color, op = 1, scene = ext.scene) {
@@ -12667,10 +12760,10 @@ function extRender(dt) {
   renderer.autoClear = false;
   renderer.render(ext.far, ext.farCam); renderer.clearDepth(); renderer.render(ext.scene, ext.cam);
   renderer.autoClear = true;
-  extOverlay(bq);
+  overlayFrame(ext, extOverlay, bq);
 }
 function extOverlay(bq) {
-  const cv = ext.cv, W = innerWidth, H = innerHeight; if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const cv = ext.cv, W = innerWidth, H = innerHeight; if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; ext.g.invalidate(); }
   cv.style.display = 'block'; const g = ext.g; g.clearRect(0, 0, W, H);
   g.font = '13px monospace'; g.textBaseline = 'middle';
   const proj = v => { const c = v.clone().project(ext.cam); return c.z < 1 && c.z > -1 && Math.abs(c.x) < 1.05 && Math.abs(c.y) < 1.05 ? [(c.x*0.5 + 0.5)*W, (-c.y*0.5 + 0.5)*H] : null; };
@@ -12733,6 +12826,94 @@ canvas.addEventListener('wheel', e => {
   ext.dist = clamp(ext.dist*Math.exp(e.deltaY*0.001), 0.45*HULL.length, 40*HULL.length);
 }, { passive: false, capture: true });
 
+/* ================= PERFORMANCE: DIAGNOSTICS PANEL AND ADAPTIVE RESOLUTION =================
+   [`] shows the panel: frame rate, per-frame CPU (script) and GPU (draw) time, draw calls and triangles, the drawing
+   buffer size and pixel ratio, canvas uploads skipped by change detection, the GPU and driver the browser reports.
+   The adaptive scaler lowers the render resolution when the frame rate drops and the GPU is the bottleneck (not when
+   the script is), and raises it again when there's headroom, never retrying a level that failed for 30 s. */
+const perf = { on: false, el: null, frames: 0, winT: 0, cpu: 0, gpu: 0, gpuN: 0, calls: 0, tris: 0, maxGap: 0,
+  base: Math.min(window.devicePixelRatio || 1, 2), scale: 1, good: 0, failAt: 2, failT: -1e9, upT: -1e9, startT: performance.now(),
+  ovDraw: 0, ovSkip: 0, rafN: 0, rafT0: 0, hz: 0, stats: null, q: [], tq: null, gpuName: '', auto: true };
+(function perfInit() {
+  try {
+    const gl = renderer.getContext(); perf.gl = gl;
+    perf.tq = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    const di = gl.getExtension('WEBGL_debug_renderer_info');
+    perf.gpuName = di ? gl.getParameter(di.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+  } catch (e) {}
+})();
+function perfRaf(now) {                               // raw refresh rate, before the cap
+  if (!perf.rafT0) perf.rafT0 = now; perf.rafN++;
+  if (now - perf.rafT0 > 1000) { perf.hz = perf.rafN*1000/(now - perf.rafT0); perf.rafN = 0; perf.rafT0 = now; }
+}
+function perfBegin() {
+  renderer.info.reset();
+  const gl = perf.gl, tq = perf.tq;
+  if (tq && perf.q.length < 4) { const q = gl.createQuery(); gl.beginQuery(tq.TIME_ELAPSED_EXT, q); perf.qOpen = q; }
+}
+function perfEnd(now, c0) {
+  const gl = perf.gl, tq = perf.tq;
+  if (perf.qOpen) { gl.endQuery(tq.TIME_ELAPSED_EXT); perf.q.push(perf.qOpen); perf.qOpen = null; }
+  while (perf.q.length && gl.getQueryParameter(perf.q[0], gl.QUERY_RESULT_AVAILABLE)) {
+    const q = perf.q.shift();
+    if (!gl.getParameter(tq.GPU_DISJOINT_EXT)) { perf.gpu += gl.getQueryParameter(q, gl.QUERY_RESULT)/1e6; perf.gpuN++; }
+    gl.deleteQuery(q);
+  }
+  const gap = now - (perf.lastNow || now); perf.lastNow = now; perf.maxGap = Math.max(perf.maxGap, gap);
+  perf.frames++; perf.cpu += performance.now() - c0; perf.calls += renderer.info.render.calls; perf.tris += renderer.info.render.triangles;
+  if (!perf.winT) perf.winT = now;
+  const span = now - perf.winT; if (span < 1000) return;
+  const n = perf.frames, st = { fps: n*1000/span, cpu: perf.cpu/n, gpu: perf.gpuN ? perf.gpu/perf.gpuN : null, calls: perf.calls/n, tris: perf.tris/n,
+    up: cvStats.up*1000/span, skip: cvStats.skip*1000/span, ovD: perf.ovDraw*1000/span, ovS: perf.ovSkip*1000/span };
+  const stalled = perf.maxGap > 250;                  // a tab switch or a load hitch: not evidence about the GPU
+  perf.stats = st; perf.winT = now; perf.frames = perf.cpu = perf.gpu = perf.gpuN = perf.calls = perf.tris = perf.maxGap = 0;
+  cvStats.up = cvStats.skip = 0; perf.ovDraw = perf.ovSkip = 0;
+  // the window may have moved to a screen with another pixel density (Retina <-> external monitor)
+  const b = Math.min(window.devicePixelRatio || 1, 2); if (b !== perf.base) { perf.base = b; perfApplyRes(); }
+  if (!stalled) perfAdapt(st, now);
+  if (perf.on) perfHudDraw();
+}
+function perfApplyRes() { renderer.setPixelRatio(perf.base*perf.scale); }
+function perfAdapt(st, now) {
+  if (!perf.auto || now - perf.startT < 4000 || !started) return;
+  const minScale = Math.max(0.35, 0.6/perf.base);
+  // GPU-bound if the timer says so, or (no timer) if the script leaves most of the frame idle
+  const gpuBound = st.gpu !== null ? st.gpu > 11 : st.cpu < 0.6*1000/st.fps;
+  if (st.fps < 50 && gpuBound && perf.scale > minScale) {
+    if (now - perf.upT < 3500) { perf.failAt = perf.scale; perf.failT = now; }   // the last step up didn't hold
+    perf.scale = Math.max(minScale, perf.scale*(st.fps < 35 ? 0.75 : 0.87)); perf.good = 0; perfApplyRes(); return;
+  }
+  perf.good = st.fps >= 56 ? perf.good + 1 : 0;
+  if (perf.good >= 3 && perf.scale < 1) {
+    const next = Math.min(1, perf.scale*1.12);
+    if (next >= perf.failAt*0.99 && now - perf.failT < 30000) return;
+    perf.scale = next; perf.upT = now; perf.good = 0; perfApplyRes();
+  }
+}
+function perfHudShow() {
+  if (!perf.el) { perf.el = document.createElement('div');
+    perf.el.style.cssText = 'position:fixed;right:10px;top:10px;z-index:50;pointer-events:none;font:12px/1.45 monospace;color:#7dff9a;'
+      + 'background:rgba(0,10,4,0.78);border:1px solid rgba(125,255,154,0.35);padding:8px 10px;white-space:pre;max-width:46vw;overflow:hidden';
+    document.body.appendChild(perf.el); }
+  perf.el.style.display = perf.on ? 'block' : 'none'; if (perf.on) perfHudDraw();
+}
+function perfHudDraw() {
+  const st = perf.stats; if (!perf.el) return;
+  if (!st) { perf.el.textContent = 'PERFORMANCE · measuring…'; return; }
+  const sz = renderer.getDrawingBufferSize(new THREE.Vector2()), f1 = x => x.toFixed(1);
+  perf.el.textContent = [
+    `PERFORMANCE                     [${codeName(bindings.perfHud)}] hide`,
+    `FPS   ${f1(st.fps).padStart(5)}   frame ${f1(1000/st.fps)} ms   screen ~${Math.round(perf.hz)} Hz (cap 60)`,
+    `CPU   ${f1(st.cpu).padStart(5)} ms (script)   GPU ${st.gpu !== null ? f1(st.gpu) + ' ms' : 'n/a (no timer)'}`,
+    `DRAWS ${Math.round(st.calls).toString().padStart(5)}   TRIS ${(st.tris/1e6).toFixed(2)} M`,
+    `RES   ${sz.x}x${sz.y}  ratio ${(perf.base*perf.scale).toFixed(2)} (${Math.round(perf.scale*100)}% of ${perf.base}, ${perf.auto ? 'auto' : 'fixed'})`,
+    `      MSAA ${renderer.getContext().getContextAttributes().antialias ? 'on' : 'off'}   devicePixelRatio ${window.devicePixelRatio}`,
+    `TEX   ${Math.round(st.up)}/s sent, ${Math.round(st.skip)}/s unchanged (skipped)`,
+    `OVL   ${Math.round(st.ovD)}/s drawn, ${Math.round(st.ovS)}/s unchanged`,
+    `GPU   ${perf.gpuName}`,
+  ].join('\n');
+}
+
 /* ================= MAIN LOOP ================= */
 function step(dt) {
   const c = controlState();
@@ -12753,8 +12934,17 @@ function step(dt) {
 }
 
 let lastFrame = performance.now(), uiAcc = 0;
+// 60 fps cap: on a 120 Hz screen every other refresh is skipped (the 2 ms slack keeps 60 Hz screens at every refresh)
+const FRAME_MIN_MS = 1000/60 - 2;
 function frame(now) {
   requestAnimationFrame(frame);
+  perfRaf(now);
+  if (now - lastFrame < FRAME_MIN_MS) return;
+  const c0 = performance.now(); perfBegin();
+  frameBody(now);
+  perfEnd(now, c0);
+}
+function frameBody(now) {
   const dt = Math.min((now - lastFrame)/1000, 0.1);
   lastFrame = now;
   if (cutscene.active || hangarOpen) { dasHide(); extHide(); }
