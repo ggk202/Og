@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OG — Cockpit prototype v0.17.6</title>
+<title>OG — Cockpit prototype v0.17.7</title>
 <style>
   html, body { margin:0; height:100%; background:#000; overflow:hidden;
     font-family: ui-monospace, Menlo, Consolas, monospace; color:#cfd8c0; }
@@ -97,7 +97,7 @@
 </head>
 <body>
 <canvas id="gl"></canvas>
-<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.6</span></div>
+<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.7</span></div>
 <div id="hangar"><div class="load" id="hangarLoad">LOADING SHIP</div>
   <div class="hint">DRAG TO ORBIT · WHEEL TO ZOOM · CLICK A HARDPOINT TO CHOOSE ITS MODULE</div>
   <div class="panel"><h2>HANGAR</h2><div class="sub" id="hullName"></div><div id="hullSel"></div><div class="sub">LOADOUT · SELECT A HARDPOINT, THEN A MODULE</div>
@@ -12795,6 +12795,7 @@ function extOverlay(bq) {
 // Load and build everything the exterior view and the docking camera need at launch, so the first [Z] (or the first
 // look at the booster) doesn't wait on a download or a shader compile
 function extPreload() {
+  perf.launchT = performance.now();
   try {
     if (typeof document === 'undefined' || !renderer) return;
     if (!ext.built) extBuild();
@@ -12847,6 +12848,7 @@ function perfRaf(now) {                               // raw refresh rate, befor
   if (now - perf.rafT0 > 1000) { perf.hz = perf.rafN*1000/(now - perf.rafT0); perf.rafN = 0; perf.rafT0 = now; }
 }
 function perfBegin() {
+  if (perf.resPending) { perf.resPending = false; renderer.setPixelRatio(perf.base*perf.scale); }
   renderer.info.reset();
   const gl = perf.gl, tq = perf.tq;
   if (tq && perf.q.length < 4) { const q = gl.createQuery(); gl.beginQuery(tq.TIME_ELAPSED_EXT, q); perf.qOpen = q; }
@@ -12873,9 +12875,12 @@ function perfEnd(now, c0) {
   if (!stalled) perfAdapt(st, now);
   if (perf.on) perfHudDraw();
 }
-function perfApplyRes() { renderer.setPixelRatio(perf.base*perf.scale); }
+// Resizing the drawing buffer clears it, so a change is applied at the start of the next frame, just before it is
+// drawn; applied after drawing, the browser would show that cleared (black) buffer for a frame
+function perfApplyRes() { perf.resPending = true; }
 function perfAdapt(st, now) {
-  if (!perf.auto || now - perf.startT < 4000 || !started) return;
+  // not while a launch is still loading models and compiling shaders (its hitches say nothing about steady load)
+  if (!perf.auto || now - perf.startT < 4000 || now - (perf.launchT || 0) < 12000 || !started) return;
   // Tablets (touch, small screen held close): small MFD text must stay readable, so the floor is high (ratio 1.5 on a
   // 2x screen), the trigger later (under 40 fps) and the steps small. Desktops: never below ratio 1.0 (0.75 on 1x).
   const touch = navigator.maxTouchPoints > 1;
@@ -12884,10 +12889,10 @@ function perfAdapt(st, now) {
   const gpuBound = st.gpu !== null ? st.gpu > 11 : st.cpu < 0.6*1000/st.fps;
   if (st.fps < slow && gpuBound && perf.scale > minScale) {
     if (now - perf.upT < 3500) { perf.failAt = perf.scale; perf.failT = now; }   // the last step up didn't hold
-    perf.scale = Math.max(minScale, perf.scale*(touch ? 0.92 : st.fps < 35 ? 0.8 : 0.88)); perf.good = 0; perfApplyRes(); return;
+    perf.scale = Math.max(minScale, perf.scale*(touch ? 0.92 : st.fps < 35 ? 0.8 : 0.88)); perf.good = 0; perf.downT = now; perfApplyRes(); return;
   }
   perf.good = st.fps >= (touch ? 50 : 56) ? perf.good + 1 : 0;
-  if (perf.good >= 3 && perf.scale < 1) {
+  if (perf.good >= 3 && perf.scale < 1 && now - (perf.downT || 0) > 8000) {
     const next = Math.min(1, perf.scale*1.12);
     if (next >= perf.failAt*0.99 && now - perf.failT < 30000) return;
     perf.scale = next; perf.upT = now; perf.good = 0; perfApplyRes();
