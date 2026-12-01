@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OG — Cockpit prototype v0.17.5</title>
+<title>OG — Cockpit prototype v0.17.6</title>
 <style>
   html, body { margin:0; height:100%; background:#000; overflow:hidden;
     font-family: ui-monospace, Menlo, Consolas, monospace; color:#cfd8c0; }
@@ -97,7 +97,7 @@
 </head>
 <body>
 <canvas id="gl"></canvas>
-<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.5</span></div>
+<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.6</span></div>
 <div id="hangar"><div class="load" id="hangarLoad">LOADING SHIP</div>
   <div class="hint">DRAG TO ORBIT · WHEEL TO ZOOM · CLICK A HARDPOINT TO CHOOSE ITS MODULE</div>
   <div class="panel"><h2>HANGAR</h2><div class="sub" id="hullName"></div><div id="hullSel"></div><div class="sub">LOADOUT · SELECT A HARDPOINT, THEN A MODULE</div>
@@ -12876,14 +12876,17 @@ function perfEnd(now, c0) {
 function perfApplyRes() { renderer.setPixelRatio(perf.base*perf.scale); }
 function perfAdapt(st, now) {
   if (!perf.auto || now - perf.startT < 4000 || !started) return;
-  const minScale = Math.max(0.35, 0.6/perf.base);
+  // Tablets (touch, small screen held close): small MFD text must stay readable, so the floor is high (ratio 1.5 on a
+  // 2x screen), the trigger later (under 40 fps) and the steps small. Desktops: never below ratio 1.0 (0.75 on 1x).
+  const touch = navigator.maxTouchPoints > 1;
+  const minScale = touch ? 0.75 : Math.max(0.5, 0.75/perf.base), slow = touch ? 40 : 50;
   // GPU-bound if the timer says so, or (no timer) if the script leaves most of the frame idle
   const gpuBound = st.gpu !== null ? st.gpu > 11 : st.cpu < 0.6*1000/st.fps;
-  if (st.fps < 50 && gpuBound && perf.scale > minScale) {
+  if (st.fps < slow && gpuBound && perf.scale > minScale) {
     if (now - perf.upT < 3500) { perf.failAt = perf.scale; perf.failT = now; }   // the last step up didn't hold
-    perf.scale = Math.max(minScale, perf.scale*(st.fps < 35 ? 0.75 : 0.87)); perf.good = 0; perfApplyRes(); return;
+    perf.scale = Math.max(minScale, perf.scale*(touch ? 0.92 : st.fps < 35 ? 0.8 : 0.88)); perf.good = 0; perfApplyRes(); return;
   }
-  perf.good = st.fps >= 56 ? perf.good + 1 : 0;
+  perf.good = st.fps >= (touch ? 50 : 56) ? perf.good + 1 : 0;
   if (perf.good >= 3 && perf.scale < 1) {
     const next = Math.min(1, perf.scale*1.12);
     if (next >= perf.failAt*0.99 && now - perf.failT < 30000) return;
