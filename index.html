@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OG — Cockpit prototype v0.17.8</title>
+<title>OG — Cockpit prototype v0.17.9</title>
 <style>
   html, body { margin:0; height:100%; background:#000; overflow:hidden;
     font-family: ui-monospace, Menlo, Consolas, monospace; color:#cfd8c0; }
@@ -97,7 +97,7 @@
 </head>
 <body>
 <canvas id="gl"></canvas>
-<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.8</span></div>
+<div id="start">CLICK TO START<small>enables audio · ESC for controls · P pause</small><span id="ver">v0.17.9</span></div>
 <div id="hangar"><div class="load" id="hangarLoad">LOADING SHIP</div>
   <div class="hint">DRAG TO ORBIT · WHEEL TO ZOOM · CLICK A HARDPOINT TO CHOOSE ITS MODULE</div>
   <div class="panel"><h2>HANGAR</h2><div class="sub" id="hullName"></div><div id="hullSel"></div><div class="sub">LOADOUT · SELECT A HARDPOINT, THEN A MODULE</div>
@@ -9175,8 +9175,17 @@ function loadModel(file, onProgress) {
         gltfLoader.parse(bytes.buffer, MODEL_DIR, gl => res(gl.scene), rej);
       }).catch(rej);
   };
-  const pr = new Promise((res, rej) => gltfLoader.load(MODEL_DIR + file, gl => res(gl.scene),
-    e => onProgress && onProgress(e), () => viaJson(res, rej)));
+  // Which format the host serves is learned from the first request: its first progress event (bytes of a .glb are
+  // arriving) or a working base64 fallback. Loads that start meanwhile wait for that answer instead of each
+  // requesting a .glb that isn't there.
+  const glbFirst = (res, rej, set) => gltfLoader.load(MODEL_DIR + file, gl => { set('glb'); res(gl.scene); },
+    e => { set('glb'); onProgress && onProgress(e); }, () => viaJson(r => { set('json'); res(r); }, e => { set('glb'); rej(e); }));
+  let pr;
+  if (!loadModel.fmt) {
+    let settle; loadModel.fmt = new Promise(r => settle = r);
+    const set = v => { if (settle) { settle(v); settle = null; } };
+    pr = new Promise((res, rej) => glbFirst(res, rej, set));
+  } else pr = loadModel.fmt.then(f => new Promise((res, rej) => f === 'json' ? viaJson(res, rej) : glbFirst(res, rej, () => {})));
   pr.catch(() => { delete hangar.files[file]; });     // a failed file is retried next time
   return (hangar.files[file] = pr);
 }
